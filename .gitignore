@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Extension build output & packaged zips
+dist/
+
+# Rust / WASM build artifacts
+crates/iroh-wasm/target/
+crates/iroh-wasm/pkg/
+
+# Local env files
+.env
+.env.local
+.env.*.local
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log

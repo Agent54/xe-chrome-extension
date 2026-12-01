@@ -1,0 +1,12 @@
+{
+  "nodeModulesDir": "auto",
+  "tasks": {
+    "icons": "deno run --no-prompt --allow-write=public scripts/generate-icons.ts",
+    "build:wasm": "deno run --no-prompt --allow-read=/opt/homebrew/opt/llvm/bin --allow-env=PATH,CC_wasm32_unknown_unknown,AR_wasm32_unknown_unknown --allow-run=rustup,wasm-pack scripts/build-wasm.ts",
+    "build:ext": "deno run --no-prompt --allow-read --allow-write=dist,node_modules/vite-cache --allow-env --allow-sys --allow-ffi=node_modules npm:vite build --configLoader native",
+    "build": "deno task build:wasm && deno task build:ext",
+    "zip": "deno task build && deno run --no-prompt --allow-read --allow-write=dist --allow-run=zip scripts/zip.ts",
+    "dev": "deno task build:wasm && deno run --no-prompt --allow-read --allow-write=dist,node_modules/vite-cache --allow-env --allow-sys --allow-ffi=node_modules --allow-net=127.0.0.1:5173,0.0.0.0:5173,[::]:5173 scripts/dev.ts",
+    "check": "deno run --no-prompt --allow-read --allow-env --allow-sys --allow-ffi=node_modules npm:svelte-check --tsconfig ./tsconfig.json --config ./svelte.config.js && deno check build.config.ts manifest.ts vite.config.ts scripts"
+  }
+}

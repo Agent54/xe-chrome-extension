@@ -1,0 +1,15 @@
+{
+  "name": "xe-chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome MV3 extension (Vite + Svelte 5) that inspects the Tabs & Windows APIs and runs an Iroh WASM ping test.",
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/chrome": "^0.3.9",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  }
+}

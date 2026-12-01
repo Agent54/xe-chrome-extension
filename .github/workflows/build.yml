@@ -1,0 +1,70 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      WASM_PACK_VERSION: 0.15.1
+      # `ring` compiles C for wasm32, which needs clang + llvm-ar rather than gcc/ar.
+      CC_wasm32_unknown_unknown: clang-18
+      AR_wasm32_unknown_unknown: llvm-ar-18
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.7.x
+          cache: true
+
+      - name: Install Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: |
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$HOME/.cargo/bin" --wildcards '*/wasm-pack'
+          wasm-pack --version
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/iroh-wasm/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('crates/iroh-wasm/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install JS dependencies
+        run: deno install --frozen
+
+      - name: Rust tests
+        run: cargo test --locked --manifest-path crates/iroh-wasm/Cargo.toml
+
+      - name: Build WASM
+        run: deno task build:wasm
+
+      - name: Type check
+        run: deno task check
+
+      - name: Build and package
+        run: deno task zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xe-chrome-extension-chrome
+          path: dist/chrome/
+          if-no-files-found: error
