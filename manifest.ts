@@ -23,10 +23,12 @@ export function createManifest({ version, devServerOrigin }: ManifestOptions): c
     description: 'Tab & Window API JSON inspector with an Iroh WASM ping connectivity test.',
     version,
     icons,
-    permissions: ['tabs', 'tabGroups', 'storage', 'alarms'],
+    // offscreen: hosts the shared Iroh node (src/offscreen) so it outlives the popup.
+    permissions: ['tabs', 'tabGroups', 'storage', 'alarms', 'offscreen'],
+    // Classic service worker (no "type": "module"): background.js is bundled without
+    // imports, and module workers are less widely supported (Orion / WebKit).
     background: {
       service_worker: 'background.js',
-      type: 'module',
     },
     action: {
       default_title: 'XE Extension Menu',

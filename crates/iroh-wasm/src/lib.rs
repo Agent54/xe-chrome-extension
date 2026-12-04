@@ -1,24 +1,32 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     str::FromStr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr,
     defaults::prod::default_relay_map,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, PathEvent, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_tickets::endpoint::EndpointTicket;
+use n0_future::{StreamExt, task, time};
+use n0_watcher::Watcher;
+use serde::Serialize;
 use url::Url;
 use wasm_bindgen::prelude::*;
-use web_time::Instant;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Standard Iroh ping protocol ALPN (wire-compatible with `iroh-ping`).
 pub const PING_ALPN: &[u8] = b"iroh/ping/0";
+
+const MAX_EVENTS: usize = 500;
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Strips any trailing FQDN dot from a relay URL's hostname.
 ///
@@ -26,8 +34,8 @@ pub const PING_ALPN: &[u8] = b"iroh/ping/0";
 /// connections when the URL hostname ends with a trailing dot (e.g.
 /// `https://euc1-1.relay.n0.iroh.link.`), which is used in Iroh's default
 /// production relay constants. Normalizing to standard domain notation
-/// (`https://euc1-1.relay.n0.iroh.link`) fixes Safari/WebKit connectivity
-/// while staying compatible with Chrome, Firefox, and native Iroh peers.
+/// (`https://euc1-1.relay.n0.iroh.link`) fixes WebKit connectivity while
+/// staying compatible with Chromium and native Iroh peers.
 pub fn strip_trailing_dot_from_relay_url(relay_url: &RelayUrl) -> RelayUrl {
     let mut url: Url = relay_url.clone().into();
     if let Some(host) = url.host_str().map(str::to_owned) {
@@ -71,81 +79,580 @@ pub fn sanitize_endpoint_addr(addr: EndpointAddr) -> EndpointAddr {
     }
 }
 
-#[derive(Debug, Default)]
-struct PingState {
-    pings_received: AtomicU32,
-    last_peer: Mutex<Option<String>>,
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Default)]
+fn describe_addr(addr: &TransportAddr) -> String {
+    match addr {
+        TransportAddr::Relay(url) => format!("relay {url}"),
+        TransportAddr::Ip(ip) => format!("direct {ip}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// One entry of the node's activity log, drained by JS via [`IrohNode::drain_events`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeEvent {
+    pub id: u64,
+    pub at_ms: f64,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Direction {
+    /// The remote dialed us (we created the ticket).
+    Incoming,
+    /// We dialed the remote (we joined a ticket).
+    Outgoing,
+}
+
+#[derive(Debug)]
+struct Peer {
+    conn: Connection,
+    direction: Direction,
+    connected_at_ms: f64,
+    pings_sent: u64,
+    pongs_received: u64,
+    pings_received: u64,
+    last_rtt_ms: Option<f64>,
+    closed: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct NodeState {
+    next_event_id: AtomicU64,
+    events: Mutex<VecDeque<NodeEvent>>,
+    peers: Mutex<BTreeMap<EndpointId, Peer>>,
+}
+
+impl NodeState {
+    fn log(
+        &self,
+        kind: &'static str,
+        peer: Option<EndpointId>,
+        message: impl Into<String>,
+        rtt_ms: Option<f64>,
+    ) {
+        let event = NodeEvent {
+            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
+            at_ms: now_ms(),
+            kind,
+            peer: peer.map(|p| p.to_string()),
+            message: message.into(),
+            rtt_ms,
+        };
+        tracing::info!(kind, peer = ?event.peer, "{}", event.message);
+        if let Ok(mut events) = self.events.lock() {
+            if events.len() >= MAX_EVENTS {
+                events.pop_front();
+            }
+            events.push_back(event);
+        }
+    }
+
+    fn drain_events(&self) -> Vec<NodeEvent> {
+        self.events
+            .lock()
+            .map(|mut events| events.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn with_peer(&self, id: EndpointId, f: impl FnOnce(&mut Peer)) {
+        if let Ok(mut peers) = self.peers.lock() {
+            if let Some(peer) = peers.get_mut(&id) {
+                f(peer);
+            }
+        }
+    }
+
+    /// Returns the open connection to `id`, if any.
+    fn open_connection(&self, id: EndpointId) -> Option<Connection> {
+        let peers = self.peers.lock().ok()?;
+        let peer = peers.get(&id)?;
+        (peer.closed.is_none() && peer.conn.close_reason().is_none()).then(|| peer.conn.clone())
+    }
+
+    /// Tracks a new connection and starts logging its network path changes.
+    fn register(self: &Arc<Self>, conn: &Connection, direction: Direction) {
+        let remote = conn.remote_id();
+        if let Ok(mut peers) = self.peers.lock() {
+            peers.insert(
+                remote,
+                Peer {
+                    conn: conn.clone(),
+                    direction,
+                    connected_at_ms: now_ms(),
+                    pings_sent: 0,
+                    pongs_received: 0,
+                    pings_received: 0,
+                    last_rtt_ms: None,
+                    closed: None,
+                },
+            );
+        }
+        let kind = match direction {
+            Direction::Incoming => "incoming-connection",
+            Direction::Outgoing => "outgoing-connection",
+        };
+        let paths: Vec<String> = conn
+            .paths()
+            .iter()
+            .map(|p| describe_addr(p.remote_addr()))
+            .collect();
+        self.log(
+            kind,
+            Some(remote),
+            format!("connected via [{}]", paths.join(", ")),
+            None,
+        );
+
+        let state = self.clone();
+        let mut path_events = conn.path_events();
+        task::spawn(async move {
+            while let Some(event) = path_events.next().await {
+                let message = match event {
+                    PathEvent::Opened { remote_addr, .. } => {
+                        format!("path opened: {}", describe_addr(&remote_addr))
+                    }
+                    PathEvent::Closed {
+                        remote_addr,
+                        last_stats,
+                        ..
+                    } => format!(
+                        "path closed: {} (last rtt {:.1} ms)",
+                        describe_addr(&remote_addr),
+                        last_stats.rtt.as_secs_f64() * 1000.0
+                    ),
+                    PathEvent::Selected { remote_addr, .. } => {
+                        format!("path selected: {}", describe_addr(&remote_addr))
+                    }
+                    PathEvent::Lagged { missed, .. } => format!("missed {missed} path events"),
+                    other => format!("{other:?}"),
+                };
+                state.log("path", Some(remote), message, None);
+            }
+        });
+    }
+
+    /// Answers PINGs on every bi-stream the remote opens until the connection closes.
+    async fn serve(self: Arc<Self>, conn: Connection) {
+        let remote = conn.remote_id();
+        loop {
+            match conn.accept_bi().await {
+                Ok((mut send, mut recv)) => {
+                    let result = async {
+                        let req = recv
+                            .read_to_end(4)
+                            .await
+                            .map_err(|e| format!("read PING: {e:#}"))?;
+                        if req != b"PING" {
+                            return Err(format!(
+                                "unexpected payload {:?}",
+                                String::from_utf8_lossy(&req)
+                            ));
+                        }
+                        self.with_peer(remote, |p| p.pings_received += 1);
+                        self.log("ping-received", Some(remote), "received PING", None);
+                        send.write_all(b"PONG")
+                            .await
+                            .map_err(|e| format!("write PONG: {e:#}"))?;
+                        send.finish().map_err(|e| format!("finish PONG: {e:#}"))?;
+                        self.log("pong-sent", Some(remote), "sent PONG", None);
+                        Ok::<_, String>(())
+                    }
+                    .await;
+                    if let Err(err) = result {
+                        self.log("error", Some(remote), format!("ping stream: {err}"), None);
+                    }
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    self.with_peer(remote, |p| p.closed = Some(reason.clone()));
+                    self.log(
+                        "connection-closed",
+                        Some(remote),
+                        format!("connection closed: {reason}"),
+                        None,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct PingProtocol {
-    state: Arc<PingState>,
+    state: Arc<NodeState>,
 }
 
 impl ProtocolHandler for PingProtocol {
     async fn accept(&self, connection: Connection) -> n0_error::Result<(), AcceptError> {
-        let remote_id = connection.remote_id().to_string();
-        let (mut send, mut recv) = connection.accept_bi().await?;
-
-        let req = recv.read_to_end(4).await.map_err(AcceptError::from_err)?;
-        if req != b"PING" {
-            return Err(AcceptError::from_err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unexpected ping payload: {req:?}"),
-            )));
-        }
-
-        self.state.pings_received.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut guard) = self.state.last_peer.lock() {
-            *guard = Some(remote_id);
-        }
-
-        send.write_all(b"PONG")
-            .await
-            .map_err(AcceptError::from_err)?;
-        send.finish()?;
-        connection.closed().await;
+        self.state.register(&connection, Direction::Incoming);
+        self.state.clone().serve(connection).await;
         Ok(())
     }
 }
 
-#[wasm_bindgen]
-pub struct PingResult {
-    rtt_ms: f64,
-    remote_id: String,
-    relay_urls: Vec<String>,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayInfo {
+    pub url: String,
+    pub connected: bool,
+    pub last_error: Option<String>,
+    pub auth_denied_reason: Option<String>,
+    pub protocol_incompatible: bool,
 }
 
-#[wasm_bindgen]
-impl PingResult {
-    #[wasm_bindgen(getter)]
-    pub fn rtt_ms(&self) -> f64 {
-        self.rtt_ms
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn remote_id(&self) -> String {
-        self.remote_id.clone()
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn relay_urls(&self) -> Vec<String> {
-        self.relay_urls.clone()
-    }
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathInfo {
+    pub id: String,
+    pub remote_addr: String,
+    pub local_addr: String,
+    pub selected: bool,
+    pub relay: bool,
+    pub rtt_ms: f64,
+    pub stats: String,
 }
 
-#[wasm_bindgen]
-pub struct IrohPingNode {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerInfo {
+    pub id: String,
+    pub direction: Direction,
+    pub side: String,
+    pub alpn: String,
+    pub connected_at_ms: f64,
+    pub open: bool,
+    pub close_reason: Option<String>,
+    pub pings_sent: u64,
+    pub pongs_received: u64,
+    pub pings_received: u64,
+    pub last_rtt_ms: Option<f64>,
+    pub paths: Vec<PathInfo>,
+    pub connection_stats: String,
+    pub remote_info: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostics {
+    pub endpoint_id: String,
+    pub uptime_ms: f64,
+    pub alpn: String,
+    pub relay_urls: Vec<String>,
+    pub ip_addrs: Vec<String>,
+    pub endpoint_addr: String,
+    pub home_relays: Vec<RelayInfo>,
+    pub relay_map: Vec<String>,
+    pub events_logged: u64,
+    pub peers: Vec<PeerInfo>,
+}
+
+/// Platform-independent node: an Iroh endpoint answering `iroh/ping/0` on all
+/// connections, keeping connections open so either side can ping again.
+#[derive(Debug)]
+pub struct Node {
     router: Router,
-    ping: PingProtocol,
+    state: Arc<NodeState>,
+    started: Instant,
+    relay_map: Vec<String>,
+}
+
+impl Node {
+    async fn start(endpoint: Endpoint, relay_map: Vec<String>) -> Node {
+        let state = Arc::new(NodeState::default());
+        state.log(
+            "started",
+            None,
+            format!("endpoint {} bound", endpoint.id()),
+            None,
+        );
+
+        let watcher_state = state.clone();
+        let mut relay_updates = endpoint.home_relay_status().stream();
+        task::spawn(async move {
+            while let Some(relays) = relay_updates.next().await {
+                for relay in relays {
+                    let mut message = format!(
+                        "home relay {}: {}",
+                        relay.url(),
+                        if relay.is_connected() { "connected" } else { "disconnected" }
+                    );
+                    if let Some(err) = relay.last_error() {
+                        message.push_str(&format!(" (last error: {err:#})"));
+                    }
+                    watcher_state.log("relay", None, message, None);
+                }
+            }
+        });
+
+        let router = Router::builder(endpoint)
+            .accept(
+                PING_ALPN,
+                PingProtocol {
+                    state: state.clone(),
+                },
+            )
+            .spawn();
+
+        Node {
+            router,
+            state,
+            started: Instant::now(),
+            relay_map,
+        }
+    }
+
+    fn endpoint(&self) -> &Endpoint {
+        self.router.endpoint()
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint().id()
+    }
+
+    pub fn addr(&self) -> EndpointAddr {
+        sanitize_endpoint_addr(self.endpoint().addr())
+    }
+
+    pub fn ticket(&self) -> String {
+        let addr = self.addr();
+        let ticket = EndpointTicket::new(addr.clone()).to_string();
+        let addrs: Vec<String> = addr.addrs.iter().map(describe_addr).collect();
+        self.state.log(
+            "ticket",
+            None,
+            format!("created ticket with [{}]", addrs.join(", ")),
+            None,
+        );
+        ticket
+    }
+
+    /// Connects to the peer (reusing an open connection) and returns its id.
+    pub async fn connect_addr(&self, addr: EndpointAddr) -> Result<EndpointId, String> {
+        let addr = sanitize_endpoint_addr(addr);
+        let remote = addr.id;
+        if self.state.open_connection(remote).is_some() {
+            self.state
+                .log("connect", Some(remote), "reusing open connection", None);
+            return Ok(remote);
+        }
+
+        let addrs: Vec<String> = addr.addrs.iter().map(describe_addr).collect();
+        self.state.log(
+            "connect",
+            Some(remote),
+            format!("dialing via [{}]", addrs.join(", ")),
+            None,
+        );
+        let started = Instant::now();
+        let conn = self
+            .endpoint()
+            .connect(addr, PING_ALPN)
+            .await
+            .map_err(|e| {
+                let msg = format!("failed to connect: {e:#}");
+                self.state.log("error", Some(remote), msg.clone(), None);
+                msg
+            })?;
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        self.state.register(&conn, Direction::Outgoing);
+        self.state.log(
+            "connect",
+            Some(remote),
+            format!("handshake completed in {elapsed:.0} ms"),
+            Some(elapsed),
+        );
+        task::spawn(self.state.clone().serve(conn));
+        Ok(remote)
+    }
+
+    pub async fn connect_ticket(&self, ticket: &str) -> Result<EndpointId, String> {
+        let ticket = EndpointTicket::from_str(ticket.trim())
+            .map_err(|e| format!("invalid Iroh ticket: {e}"))?;
+        self.connect_addr(ticket.endpoint_addr().clone()).await
+    }
+
+    /// Sends PING over the open connection to `remote` and returns the RTT in ms.
+    pub async fn ping(&self, remote: EndpointId) -> Result<f64, String> {
+        let result = async {
+            let conn = self
+                .state
+                .open_connection(remote)
+                .ok_or_else(|| "no open connection to this peer".to_string())?;
+            self.state.with_peer(remote, |p| p.pings_sent += 1);
+            self.state.log("ping-sent", Some(remote), "sent PING", None);
+
+            let start = Instant::now();
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("open stream: {e:#}"))?;
+            send.write_all(b"PING")
+                .await
+                .map_err(|e| format!("write PING: {e:#}"))?;
+            send.finish().map_err(|e| format!("finish PING: {e:#}"))?;
+            let response = recv
+                .read_to_end(4)
+                .await
+                .map_err(|e| format!("read PONG: {e:#}"))?;
+            let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if response != b"PONG" {
+                return Err(format!(
+                    "unexpected response {:?}",
+                    String::from_utf8_lossy(&response)
+                ));
+            }
+            Ok(rtt_ms)
+        }
+        .await;
+
+        match result {
+            Ok(rtt_ms) => {
+                self.state.with_peer(remote, |p| {
+                    p.pongs_received += 1;
+                    p.last_rtt_ms = Some(rtt_ms);
+                });
+                self.state.log(
+                    "pong-received",
+                    Some(remote),
+                    format!("received PONG in {rtt_ms:.1} ms"),
+                    Some(rtt_ms),
+                );
+                Ok(rtt_ms)
+            }
+            Err(err) => {
+                self.state
+                    .log("error", Some(remote), format!("ping failed: {err}"), None);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn drain_events(&self) -> Vec<NodeEvent> {
+        self.state.drain_events()
+    }
+
+    pub async fn diagnostics(&self) -> Diagnostics {
+        let endpoint = self.endpoint();
+        let addr = self.addr();
+
+        let connections: Vec<(EndpointId, Connection, PeerInfo)> = self
+            .state
+            .peers
+            .lock()
+            .map(|peers| {
+                peers
+                    .iter()
+                    .map(|(id, peer)| {
+                        let conn = &peer.conn;
+                        let close_reason = peer
+                            .closed
+                            .clone()
+                            .or_else(|| conn.close_reason().map(|r| r.to_string()));
+                        let paths = conn
+                            .paths()
+                            .iter()
+                            .map(|p| PathInfo {
+                                id: format!("{:?}", p.id()),
+                                remote_addr: describe_addr(p.remote_addr()),
+                                local_addr: format!("{:?}", p.local_addr()),
+                                selected: p.is_selected(),
+                                relay: p.is_relay(),
+                                rtt_ms: p.rtt().as_secs_f64() * 1000.0,
+                                stats: format!("{:?}", p.stats()),
+                            })
+                            .collect();
+                        let info = PeerInfo {
+                            id: id.to_string(),
+                            direction: peer.direction,
+                            side: format!("{:?}", conn.side()),
+                            alpn: String::from_utf8_lossy(conn.alpn()).into_owned(),
+                            connected_at_ms: peer.connected_at_ms,
+                            open: close_reason.is_none(),
+                            close_reason,
+                            pings_sent: peer.pings_sent,
+                            pongs_received: peer.pongs_received,
+                            pings_received: peer.pings_received,
+                            last_rtt_ms: peer.last_rtt_ms,
+                            paths,
+                            connection_stats: format!("{:?}", conn.stats()),
+                            remote_info: None,
+                        };
+                        (*id, conn.clone(), info)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut peers = Vec::with_capacity(connections.len());
+        for (id, _conn, mut info) in connections {
+            info.remote_info = endpoint.remote_info(id).await.map(|r| format!("{r:?}"));
+            peers.push(info);
+        }
+
+        let home_relays = endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .map(|relay| RelayInfo {
+                url: relay.url().to_string(),
+                connected: relay.is_connected(),
+                last_error: relay.last_error().map(|e| format!("{e:#}")),
+                auth_denied_reason: relay.auth_denied_reason().map(str::to_owned),
+                protocol_incompatible: relay.is_protocol_incompatible(),
+            })
+            .collect();
+
+        Diagnostics {
+            endpoint_id: endpoint.id().to_string(),
+            uptime_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            alpn: String::from_utf8_lossy(PING_ALPN).into_owned(),
+            relay_urls: addr.relay_urls().map(|u| u.to_string()).collect(),
+            ip_addrs: addr.ip_addrs().map(|a| a.to_string()).collect(),
+            endpoint_addr: format!("{addr:?}"),
+            home_relays,
+            relay_map: self.relay_map.clone(),
+            events_logged: self.state.next_event_id.load(Ordering::Relaxed),
+            peers,
+        }
+    }
+
+    pub async fn shutdown(self) -> Result<(), String> {
+        self.router
+            .shutdown()
+            .await
+            .map_err(|e| format!("failed to shut down Iroh node: {e:#}"))
+    }
+}
+
+fn js_err(err: String) -> JsValue {
+    JsValue::from_str(&err)
 }
 
 #[wasm_bindgen]
-impl IrohPingNode {
-    /// Spawns a browser-safe Iroh endpoint connected to the N0 relays (without
-    /// trailing dots in relay hostnames) and accepts incoming `iroh/ping/0`
-    /// connections.
-    pub async fn spawn() -> Result<IrohPingNode, JsValue> {
+pub struct IrohNode {
+    inner: Node,
+}
+
+#[wasm_bindgen]
+impl IrohNode {
+    /// Spawns an Iroh endpoint on the N0 relays (trailing dots stripped for
+    /// WebKit) that answers `iroh/ping/0` on all connections.
+    pub async fn spawn() -> Result<IrohNode, JsValue> {
         console_error_panic_hook::set_once();
         #[cfg(target_arch = "wasm32")]
         {
@@ -153,118 +660,77 @@ impl IrohPingNode {
         }
 
         let relay_map = safari_safe_relay_map();
+        let relay_urls = relay_map.urls::<Vec<RelayUrl>>().iter().map(|u| u.to_string()).collect();
         let endpoint = Endpoint::builder(presets::N0)
             .relay_mode(RelayMode::Custom(relay_map))
             .bind()
             .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to bind Iroh endpoint: {e:#}")))?;
+            .map_err(|e| js_err(format!("failed to bind Iroh endpoint: {e:#}")))?;
 
-        let ping = PingProtocol::default();
-        let router = Router::builder(endpoint)
-            .accept(PING_ALPN, ping.clone())
-            .spawn();
+        let node = Node::start(endpoint, relay_urls).await;
 
-        // Wait until the endpoint has connected to a home relay so tickets include a relay URL.
-        router.endpoint().online().await;
-
-        Ok(IrohPingNode { router, ping })
-    }
-
-    /// Returns this node's public EndpointId.
-    #[wasm_bindgen(getter)]
-    pub fn endpoint_id(&self) -> String {
-        self.router.endpoint().id().to_string()
-    }
-
-    /// Returns the sanitized relay URLs currently associated with this endpoint.
-    pub fn relay_urls(&self) -> Vec<String> {
-        sanitize_endpoint_addr(self.router.endpoint().addr())
-            .relay_urls()
-            .map(|u| u.to_string())
-            .collect()
-    }
-
-    /// Generates an [`EndpointTicket`] string with trailing-dot-free relay URLs.
-    pub fn create_ticket(&self) -> String {
-        let addr = sanitize_endpoint_addr(self.router.endpoint().addr());
-        EndpointTicket::new(addr).to_string()
-    }
-
-    /// Joins the remote peer described by `ticket_str` and sends an `iroh/ping/0`
-    /// PING/PONG probe, returning the measured round-trip time in milliseconds.
-    pub async fn ping_ticket(&self, ticket_str: String) -> Result<PingResult, JsValue> {
-        let trimmed = ticket_str.trim();
-        let ticket = EndpointTicket::from_str(trimmed)
-            .map_err(|e| JsValue::from_str(&format!("Invalid Iroh ticket: {e}")))?;
-
-        let addr = sanitize_endpoint_addr(ticket.endpoint_addr().clone());
-        let remote_id = addr.id.to_string();
-        let relay_urls: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
-
-        let conn = self
-            .router
-            .endpoint()
-            .connect(addr, PING_ALPN)
+        // Tickets need a relay URL to be dialable from browsers, so wait for the home
+        // relay, but don't hang forever: diagnostics are more useful than a stuck spinner.
+        if time::timeout(ONLINE_TIMEOUT, node.endpoint().online())
             .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to connect to peer: {e:#}")))?;
-
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to open ping stream: {e:#}")))?;
-
-        let start = Instant::now();
-        send.write_all(b"PING")
-            .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to write PING: {e:#}")))?;
-        send.finish()
-            .map_err(|e| JsValue::from_str(&format!("Failed to finish PING stream: {e:#}")))?;
-
-        let response = recv
-            .read_to_end(4)
-            .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to read PONG: {e:#}")))?;
-        let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-        conn.close(0u32.into(), b"bye!");
-
-        if response != b"PONG" {
-            return Err(JsValue::from_str(&format!(
-                "Unexpected ping response: {:?}",
-                String::from_utf8_lossy(&response)
-            )));
+            .is_err()
+        {
+            node.state.log(
+                "error",
+                None,
+                format!(
+                    "no home relay after {}s; tickets may not be dialable",
+                    ONLINE_TIMEOUT.as_secs()
+                ),
+                None,
+            );
+        } else {
+            node.state.log("online", None, "connected to home relay", None);
         }
 
-        Ok(PingResult {
-            rtt_ms,
-            remote_id,
-            relay_urls,
+        Ok(IrohNode { inner: node })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn endpoint_id(&self) -> String {
+        self.inner.endpoint_id().to_string()
+    }
+
+    /// Generates an [`EndpointTicket`] with trailing-dot-free relay URLs.
+    pub fn create_ticket(&self) -> String {
+        self.inner.ticket()
+    }
+
+    /// Connects to the ticket's peer (or reuses the connection) and returns its EndpointId.
+    pub async fn connect(&self, ticket: String) -> Result<String, JsValue> {
+        self.inner
+            .connect_ticket(&ticket)
+            .await
+            .map(|id| id.to_string())
+            .map_err(js_err)
+    }
+
+    /// Pings a connected peer (either direction) and returns the RTT in milliseconds.
+    pub async fn ping(&self, endpoint_id: String) -> Result<f64, JsValue> {
+        let id = EndpointId::from_str(&endpoint_id)
+            .map_err(|e| js_err(format!("invalid endpoint id: {e}")))?;
+        self.inner.ping(id).await.map_err(js_err)
+    }
+
+    /// Returns and clears the pending activity events as a JSON array.
+    pub fn drain_events(&self) -> String {
+        serde_json::to_string(&self.inner.drain_events()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Returns endpoint, relay, peer, path, and connection diagnostics as JSON.
+    pub async fn diagnostics(&self) -> String {
+        serde_json::to_string(&self.inner.diagnostics().await).unwrap_or_else(|e| {
+            serde_json::json!({ "error": e.to_string() }).to_string()
         })
     }
 
-    /// Total number of incoming `PING` requests answered by this node.
-    #[wasm_bindgen(getter)]
-    pub fn pings_received(&self) -> u32 {
-        self.ping.state.pings_received.load(Ordering::Relaxed)
-    }
-
-    /// EndpointId of the most recent remote peer that pinged this node.
-    #[wasm_bindgen(getter)]
-    pub fn last_peer(&self) -> Option<String> {
-        self.ping
-            .state
-            .last_peer
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-    }
-
-    /// Gracefully shuts down the Iroh router and endpoint.
     pub async fn shutdown(self) -> Result<(), JsValue> {
-        self.router
-            .shutdown()
-            .await
-            .map_err(|e| JsValue::from_str(&format!("Failed to shutdown Iroh node: {e:#}")))
+        self.inner.shutdown().await.map_err(js_err)
     }
 }
 
@@ -306,5 +772,62 @@ mod tests {
 
         let relays: Vec<String> = clean.relay_urls().map(|u| u.to_string()).collect();
         assert_eq!(relays, vec!["https://euc1-1.relay.n0.iroh.link/"]);
+    }
+
+    async fn local_node() -> Node {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        Node::start(endpoint, Vec::new()).await
+    }
+
+    fn local_addr(node: &Node) -> EndpointAddr {
+        let sockets = node.endpoint().bound_sockets();
+        EndpointAddr::from_parts(node.endpoint_id(), sockets.into_iter().map(TransportAddr::Ip))
+    }
+
+    fn kinds(events: &[NodeEvent]) -> Vec<&'static str> {
+        events.iter().map(|e| e.kind).collect()
+    }
+
+    #[tokio::test]
+    async fn both_sides_can_ping_and_log_activity() {
+        let creator = local_node().await;
+        let joiner = local_node().await;
+
+        let creator_id = joiner.connect_addr(local_addr(&creator)).await.unwrap();
+        assert_eq!(creator_id, creator.endpoint_id());
+
+        // Joiner pings creator, then creator pings back over the same connection.
+        joiner.ping(creator_id).await.unwrap();
+        creator.ping(joiner.endpoint_id()).await.unwrap();
+        joiner.ping(creator_id).await.unwrap();
+
+        let creator_events = creator.drain_events();
+        let creator_kinds = kinds(&creator_events);
+        assert!(creator_kinds.contains(&"incoming-connection"), "{creator_kinds:?}");
+        assert_eq!(creator_kinds.iter().filter(|k| **k == "ping-received").count(), 2);
+        assert!(creator_kinds.contains(&"pong-received"), "{creator_kinds:?}");
+
+        let joiner_kinds = kinds(&joiner.drain_events());
+        assert!(joiner_kinds.contains(&"outgoing-connection"), "{joiner_kinds:?}");
+        assert_eq!(joiner_kinds.iter().filter(|k| **k == "pong-received").count(), 2);
+        assert!(joiner_kinds.contains(&"ping-received"), "{joiner_kinds:?}");
+
+        let diag = creator.diagnostics().await;
+        assert_eq!(diag.peers.len(), 1);
+        let peer = &diag.peers[0];
+        assert!(peer.open);
+        assert_eq!(peer.pings_received, 2);
+        assert_eq!(peer.pongs_received, 1);
+        assert!(!peer.paths.is_empty());
+        serde_json::to_string(&diag).unwrap();
+
+        joiner.shutdown().await.unwrap();
+        creator.shutdown().await.unwrap();
     }
 }

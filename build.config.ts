@@ -14,7 +14,7 @@ export const paths = {
 };
 
 /** Extension pages. Each `src/<name>/index.html` is emitted as `<name>/index.html`. */
-export const pages = ['popup', 'inspector'] as const;
+export const pages = ['popup', 'inspector', 'offscreen'] as const;
 
 export const pageEntry = (name: string) => resolve(`src/${name}/index.html`);
 export const backgroundEntry = resolve('src/background.ts');

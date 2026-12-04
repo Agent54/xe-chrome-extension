@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { collectApiSnapshot } from '../lib/inspect';
+  import { openExtensionPage } from '../lib/pages';
 
   let formattedJson = $state('Loading tab & window APIs...');
   let loading = $state(true);
   let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
 
   async function openConnectDevice() {
-    const url = chrome.runtime.getURL('popup/index.html?view=connect&tab=1');
-    await chrome.tabs.create({ url });
+    await openExtensionPage('popup/index.html?view=connect&tab=1');
   }
 
   async function refresh() {

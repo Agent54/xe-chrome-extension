@@ -26,11 +26,51 @@ function manifestPlugin(): Plugin {
   };
 }
 
+/** The service worker is registered as a classic script, so it must not import other chunks. */
+function selfContainedBackgroundPlugin(): Plugin {
+  return {
+    name: 'xe:self-contained-background',
+    apply: 'build',
+    generateBundle(_, bundle) {
+      const chunk = Object.values(bundle).find(
+        (output) => output.type === 'chunk' && output.fileName === 'background.js',
+      );
+      if (!chunk || chunk.type !== 'chunk') {
+        this.error('background.js was not emitted');
+      } else if (chunk.imports.length > 0 || chunk.dynamicImports.length > 0) {
+        this.error(`background.js must be self-contained but imports: ${[...chunk.imports, ...chunk.dynamicImports].join(', ')}`);
+      }
+    },
+  };
+}
+
+/**
+ * WebKit-based browsers (Orion) apply CORS to `crossorigin` resources on the extension
+ * scheme and can refuse to load them, leaving extension pages blank.
+ */
+function stripCrossoriginPlugin(): Plugin {
+  return {
+    name: 'xe:strip-crossorigin',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler: (html) => html.replace(/\s+crossorigin(="[^"]*")?(?=[\s>])/g, ''),
+    },
+  };
+}
+
 export default defineConfig({
   root: paths.src,
+  // Relative URLs keep pages working regardless of the extension URL scheme.
+  base: './',
   publicDir: paths.public,
   cacheDir: paths.cache,
-  plugins: [svelte({ configFile: paths.svelteConfig }), manifestPlugin()],
+  plugins: [
+    svelte({ configFile: paths.svelteConfig }),
+    manifestPlugin(),
+    selfContainedBackgroundPlugin(),
+    stripCrossoriginPlugin(),
+  ],
   server: {
     host: DEV_SERVER_HOST,
     port: DEV_SERVER_PORT,
@@ -43,7 +83,7 @@ export default defineConfig({
   build: {
     outDir: paths.out,
     emptyOutDir: true,
-    modulePreload: { polyfill: false },
+    modulePreload: false,
     rolldownOptions: {
       input: {
         ...Object.fromEntries(pages.map((name) => [name, pageEntry(name)])),

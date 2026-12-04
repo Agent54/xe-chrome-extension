@@ -31,6 +31,107 @@ function listKeys(target: unknown): string[] | UnavailableResult {
   return Array.from(keys).sort();
 }
 
+// Properties of chrome.tabs.Tab / chrome.windows.Window per the Chrome API schema.
+// Anything else on returned objects is browser-specific (e.g. Vivaldi's vivExtData).
+const STANDARD_TAB_KEYS = new Set([
+  'active', 'audible', 'autoDiscardable', 'discarded', 'favIconUrl', 'frozen', 'groupId',
+  'height', 'highlighted', 'id', 'incognito', 'index', 'lastAccessed', 'mutedInfo',
+  'openerTabId', 'pendingUrl', 'pinned', 'selected', 'sessionId', 'splitViewId', 'status',
+  'title', 'url', 'width', 'windowId',
+]);
+
+const STANDARD_WINDOW_KEYS = new Set([
+  'alwaysOnTop', 'focused', 'height', 'id', 'incognito', 'left', 'sessionId', 'state', 'tabs',
+  'top', 'type', 'width',
+]);
+
+interface ExtraFields {
+  id: unknown;
+  windowId?: unknown;
+  title?: unknown;
+  fields: Record<string, unknown>;
+}
+
+/** Vivaldi stores vivExtData as a JSON string; show it parsed next to the raw value. */
+function decodeField(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
+  try {
+    return { raw: value, parsed: JSON.parse(trimmed) };
+  } catch {
+    return value;
+  }
+}
+
+/** Own properties not in the standard schema, including non-enumerable ones JSON.stringify skips. */
+function extraFields(obj: unknown, standard: Set<string>): Record<string, unknown> | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const record = obj as Record<string, unknown>;
+  const extras: Record<string, unknown> = {};
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (!standard.has(key)) extras[key] = decodeField(record[key]);
+  }
+  return Object.keys(extras).length > 0 ? extras : null;
+}
+
+function asArray(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? (value as Record<string, unknown>[]) : [];
+}
+
+function workspaceIdOf(fields: Record<string, unknown>): unknown {
+  const viv = fields.vivExtData;
+  const data =
+    viv && typeof viv === 'object' && 'parsed' in viv ? (viv as { parsed: unknown }).parsed : viv;
+  return data && typeof data === 'object' ? (data as Record<string, unknown>).workspaceId : undefined;
+}
+
+function collectNonStandardFields(allTabs: unknown, allWindows: unknown) {
+  const windows = asArray(allWindows);
+  const tabs = new Map<unknown, ExtraFields>();
+  for (const tab of [...asArray(allTabs), ...windows.flatMap((w) => asArray(w.tabs))]) {
+    const fields = extraFields(tab, STANDARD_TAB_KEYS);
+    if (!fields) continue;
+    const existing = tabs.get(tab.id);
+    tabs.set(tab.id, {
+      id: tab.id,
+      windowId: tab.windowId,
+      title: tab.title,
+      fields: { ...existing?.fields, ...fields },
+    });
+  }
+
+  const windowExtras: ExtraFields[] = [];
+  for (const win of windows) {
+    const fields = extraFields(win, STANDARD_WINDOW_KEYS);
+    if (fields) windowExtras.push({ id: win.id, fields });
+  }
+
+  const tabExtras = Array.from(tabs.values());
+  const workspaces: Record<string, number> = {};
+  for (const tab of tabExtras) {
+    const workspaceId = workspaceIdOf(tab.fields);
+    if (workspaceId !== undefined) {
+      const key = String(workspaceId);
+      workspaces[key] = (workspaces[key] ?? 0) + 1;
+    }
+  }
+
+  return {
+    fieldNames: {
+      tabs: Array.from(new Set(tabExtras.flatMap((t) => Object.keys(t.fields)))).sort(),
+      windows: Array.from(new Set(windowExtras.flatMap((w) => Object.keys(w.fields)))).sort(),
+    },
+    vivaldi: {
+      tabsWithVivExtData: tabExtras.filter((t) => 'vivExtData' in t.fields).length,
+      windowsWithVivExtData: windowExtras.filter((w) => 'vivExtData' in w.fields).length,
+      tabCountByWorkspaceId: workspaces,
+    },
+    tabs: tabExtras,
+    windows: windowExtras,
+  };
+}
+
 export interface ExtensionApiSnapshot {
   capturedAt: string;
   environment: {
@@ -42,6 +143,7 @@ export interface ExtensionApiSnapshot {
     permissions: unknown;
     namespaces: Record<string, boolean>;
   };
+  nonStandardFields: ReturnType<typeof collectNonStandardFields>;
   tabs: {
     currentTab: unknown;
     activeTabs: unknown;
@@ -69,6 +171,9 @@ export interface ExtensionApiSnapshot {
 }
 
 export async function collectApiSnapshot(): Promise<ExtensionApiSnapshot> {
+  if (typeof chrome === 'undefined') {
+    throw new Error('The chrome extension API object is not defined on this page');
+  }
   const rawChrome = chrome as unknown as Record<string, unknown>;
 
   const [
@@ -150,6 +255,7 @@ export async function collectApiSnapshot(): Promise<ExtensionApiSnapshot> {
         action: Boolean(rawChrome.action),
       },
     },
+    nonStandardFields: collectNonStandardFields(allTabs, allWindows),
     tabs: {
       currentTab,
       activeTabs,

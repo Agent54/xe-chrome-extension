@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +12,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a push run mid-release (between deleting and recreating the rolling release).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -68,3 +70,41 @@ jobs:
           name: xe-chrome-extension-chrome
           path: dist/chrome/
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-zip
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-zip
+          path: release
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          zip_path=$(ls release/*.zip)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release create "$GITHUB_REF_NAME" "$zip_path" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          else
+            # Rolling release of main with a stable asset URL:
+            # https://github.com/<repo>/releases/latest/download/xe-chrome-extension-chrome.zip
+            cp "$zip_path" release/xe-chrome-extension-chrome.zip
+            gh release delete latest --yes --cleanup-tag || true
+            gh release create latest release/xe-chrome-extension-chrome.zip \
+              --target "$GITHUB_SHA" \
+              --title "Latest main build" \
+              --notes "Built from ${GITHUB_SHA} ($(basename "$zip_path")). Unzip and load unpacked, or install the zip in Orion." \
+              --latest
+          fi
