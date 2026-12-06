@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, int]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -95,16 +95,29 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           zip_path=$(ls release/*.zip)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            gh release create "$GITHUB_REF_NAME" "$zip_path" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
-          else
-            # Rolling release of main with a stable asset URL:
-            # https://github.com/<repo>/releases/latest/download/xe-chrome-extension-chrome.zip
+          notes="Built from ${GITHUB_SHA} ($(basename "$zip_path")). Unzip and load unpacked, or install the zip in Orion."
+
+          # Replaces a rolling release so its asset URL stays stable:
+          # https://github.com/<repo>/releases/download/<tag>/xe-chrome-extension-chrome.zip
+          rolling_release() {
+            local tag=$1 title=$2
+            shift 2
             cp "$zip_path" release/xe-chrome-extension-chrome.zip
-            gh release delete latest --yes --cleanup-tag || true
-            gh release create latest release/xe-chrome-extension-chrome.zip \
-              --target "$GITHUB_SHA" \
-              --title "Latest main build" \
-              --notes "Built from ${GITHUB_SHA} ($(basename "$zip_path")). Unzip and load unpacked, or install the zip in Orion." \
-              --latest
-          fi
+            gh release delete "$tag" --yes --cleanup-tag || true
+            gh release create "$tag" release/xe-chrome-extension-chrome.zip \
+              --target "$GITHUB_SHA" --title "$title" --notes "$notes" "$@"
+          }
+
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              gh release create "$GITHUB_REF_NAME" "$zip_path" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+              ;;
+            refs/heads/main)
+              # Also reachable as /releases/latest/download/xe-chrome-extension-chrome.zip
+              rolling_release latest "Latest main build" --latest
+              ;;
+            refs/heads/int)
+              # Tag differs from the branch name to avoid an ambiguous `int` ref.
+              rolling_release int-latest "Latest int build" --prerelease --latest=false
+              ;;
+          esac

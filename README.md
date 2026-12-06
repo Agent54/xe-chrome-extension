@@ -61,6 +61,7 @@ CI ([.github/workflows/build.yml](.github/workflows/build.yml), the one dot fold
 
 Releases:
 - Every push to `main` replaces the rolling **Latest main build** release (tag `latest`); the zip is always at `https://github.com/Agent54/xe-chrome-extension/releases/latest/download/xe-chrome-extension-chrome.zip`.
+- Every push to `int` replaces the rolling **Latest int build** prerelease (tag `int-latest`); the zip is always at `https://github.com/Agent54/xe-chrome-extension/releases/download/int-latest/xe-chrome-extension-chrome.zip`.
 - Pushing a `v*` tag creates a versioned release with generated notes.
 
 ### Trying in Orion Mobile (iOS / iPadOS)
