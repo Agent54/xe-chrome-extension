@@ -20,6 +20,6 @@
   .crash {
     padding: 12px;
     font: 12px/1.4 ui-monospace, Menlo, monospace;
-    color: #991b1b;
+    color: var(--err-fg);
   }
 </style>

@@ -11,8 +11,8 @@ body,
   padding: 0;
   width: 100%;
   min-height: 100dvh;
-  background-color: #ffffff;
-  color: #111111;
+  background-color: var(--bg);
+  color: var(--fg);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
   -webkit-font-smoothing: antialiased;
 }

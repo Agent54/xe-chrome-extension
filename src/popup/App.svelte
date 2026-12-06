@@ -1,5 +1,6 @@
 <script lang="ts">
   import { openExtensionPage } from '../lib/pages';
+  import ThemeToggle from '../lib/ThemeToggle.svelte';
   import Connect from './Connect.svelte';
 
   type View = 'menu' | 'connect';
@@ -32,9 +33,12 @@
       </button>
       <button type="button" class="nav-item" onclick={openInspector}>Inspector</button>
     </nav>
-    {#if !openedAsTab}
-      <button type="button" class="btn small" onclick={openInTab}>Open in tab</button>
-    {/if}
+    <div class="header-actions">
+      <ThemeToggle />
+      {#if !openedAsTab}
+        <button type="button" class="btn small" onclick={openInTab}>Open in tab</button>
+      {/if}
+    </div>
   </header>
 
   {#if view === 'menu'}
@@ -73,9 +77,16 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     padding-bottom: 10px;
-    border-bottom: 1px solid #ececec;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .nav {
@@ -89,19 +100,20 @@
     border: none;
     border-radius: 6px;
     background: transparent;
-    color: #444444;
+    color: var(--fg-muted);
     padding: 5px 10px;
     font-size: 12px;
     font-weight: 500;
   }
 
   .nav-item:hover {
-    background: #f3f3f3;
+    background: var(--bg-hover);
+    color: var(--fg);
   }
 
   .nav-item.active {
-    background: #111111;
-    color: #ffffff;
+    background: var(--accent);
+    color: var(--accent-fg);
   }
 
   .menu {
@@ -114,10 +126,10 @@
     appearance: none;
     width: 100%;
     text-align: left;
-    border: 1px solid #e2e2e2;
+    border: 1px solid var(--border);
     border-radius: 10px;
-    background: #ffffff;
-    color: #111111;
+    background: var(--bg);
+    color: var(--fg);
     padding: 14px 16px;
     display: flex;
     flex-direction: column;
@@ -125,8 +137,8 @@
   }
 
   .menu-item:hover {
-    background: #f7f7f7;
-    border-color: #cccccc;
+    background: var(--bg-subtle);
+    border-color: var(--border-strong);
   }
 
   .menu-title {
@@ -136,6 +148,6 @@
 
   .menu-desc {
     font-size: 12px;
-    color: #555555;
+    color: var(--fg-muted);
   }
 </style>

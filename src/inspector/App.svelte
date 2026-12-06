@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { collectApiSnapshot } from '../lib/inspect';
   import { openExtensionPage } from '../lib/pages';
+  import ThemeToggle from '../lib/ThemeToggle.svelte';
 
   let formattedJson = $state('Loading tab & window APIs...');
   let loading = $state(true);
@@ -48,6 +49,7 @@
 
 <main class="page">
   <div class="controls">
+    <div class="theme"><ThemeToggle /></div>
     <button type="button" onclick={openConnectDevice}>Connect Device</button>
     <button type="button" onclick={refresh} disabled={loading}>
       {loading ? 'Refreshing...' : 'Refresh'}
@@ -71,8 +73,8 @@
     position: relative;
     width: 100%;
     min-height: 100dvh;
-    background: #ffffff;
-    color: #111111;
+    background: var(--bg);
+    color: var(--fg);
     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
       env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   }
@@ -81,20 +83,26 @@
     position: sticky;
     top: 0;
     display: flex;
+    align-items: center;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 8px;
     padding: 12px 16px;
-    background: rgba(255, 255, 255, 0.92);
+    background: var(--bg-overlay);
     backdrop-filter: blur(6px);
-    border-bottom: 1px solid #ececec;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .theme {
+    margin-right: auto;
   }
 
   button {
     appearance: none;
-    border: 1px solid #d4d4d4;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
-    background: #ffffff;
-    color: #111111;
+    background: var(--bg);
+    color: var(--fg);
     font: inherit;
     font-size: 12px;
     padding: 6px 10px;
@@ -102,7 +110,7 @@
   }
 
   button:hover:not(:disabled) {
-    background: #f5f5f5;
+    background: var(--bg-hover);
   }
 
   button:disabled {

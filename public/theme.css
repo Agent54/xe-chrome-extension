@@ -1,0 +1,73 @@
+/* Colour tokens shared by all extension pages (Vercel/Geist-style greys).
+   Plain CSS copied verbatim so it also styles the boot panel when the bundle fails.
+   Follows the system scheme; boot.js sets html[data-theme] for a saved override. */
+
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#ffffff, #0a0a0a);
+  --bg-subtle: light-dark(#fafafa, #111111);
+  --bg-hover: light-dark(#f2f2f2, #1f1f1f);
+  --bg-overlay: light-dark(rgb(255 255 255 / 0.88), rgb(10 10 10 / 0.88));
+
+  --fg: light-dark(#171717, #ededed);
+  --fg-muted: light-dark(#666666, #a1a1a1);
+  --fg-subtle: light-dark(#8f8f8f, #7d7d7d);
+
+  --border: light-dark(#ebebeb, #242424);
+  --border-strong: light-dark(#d4d4d4, #333333);
+
+  --accent: light-dark(#171717, #ededed);
+  --accent-fg: light-dark(#ffffff, #0a0a0a);
+  --accent-hover: light-dark(#383838, #cccccc);
+
+  --ok-bg: light-dark(#dcfce7, #0b2a17);
+  --ok-fg: light-dark(#166534, #4ade80);
+  --warn-bg: light-dark(#fef3c7, #2b2006);
+  --warn-fg: light-dark(#92400e, #fbbf24);
+  --err-bg: light-dark(#fef2f2, #2a1013);
+  --err-fg: light-dark(#991b1b, #f87171);
+  --err-border: light-dark(#fecaca, #5a1d22);
+  --info-bg: light-dark(#f8fafc, #111111);
+  --info-fg: light-dark(#334155, #a1a1a1);
+  --info-border: light-dark(#e2e8f0, #262626);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+#boot {
+  padding: 12px;
+  font: 12px/1.4 ui-monospace, Menlo, monospace;
+  background: var(--bg);
+  color: var(--fg);
+  border-bottom: 1px solid var(--border);
+}
+
+#boot button {
+  margin: 0 6px 6px 0;
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+
+#boot pre {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

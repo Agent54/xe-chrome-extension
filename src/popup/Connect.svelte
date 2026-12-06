@@ -348,7 +348,7 @@
   }
 
   .kv dt {
-    color: #666666;
+    color: var(--fg-muted);
     font-size: 11px;
     padding-top: 2px;
   }
@@ -363,8 +363,8 @@
     margin: 0;
     padding: 8px;
     border-radius: 6px;
-    background: #fafafa;
-    border: 1px solid #ececec;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
     white-space: pre-wrap;
     word-break: break-all;
   }
@@ -386,23 +386,27 @@
 
   .ticket-input {
     width: 100%;
-    border: 1px solid #d4d4d4;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
     padding: 8px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     resize: vertical;
-    background: #ffffff;
-    color: #111111;
+    background: var(--bg);
+    color: var(--fg);
+  }
+
+  .ticket-input::placeholder {
+    color: var(--fg-subtle);
   }
 
   .ticket-input:focus {
-    outline: 2px solid #111111;
+    outline: 2px solid var(--accent);
     outline-offset: -1px;
   }
 
   .peer {
-    border: 1px solid #ececec;
+    border: 1px solid var(--border);
     border-radius: 8px;
     padding: 10px;
     display: flex;
@@ -411,7 +415,7 @@
   }
 
   .err-text {
-    color: #991b1b;
+    color: var(--err-fg);
   }
 
   .events {
@@ -432,11 +436,11 @@
     flex-wrap: wrap;
     font-size: 12px;
     padding-bottom: 4px;
-    border-bottom: 1px solid #f3f3f3;
+    border-bottom: 1px solid var(--border);
   }
 
   .event-time {
-    color: #888888;
+    color: var(--fg-subtle);
     font-size: 11px;
     font-variant-numeric: tabular-nums;
   }
@@ -449,6 +453,6 @@
     cursor: pointer;
     font-size: 12px;
     font-weight: 600;
-    color: #444444;
+    color: var(--fg-muted);
   }
 </style>

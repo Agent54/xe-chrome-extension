@@ -5,6 +5,14 @@
 (function () {
   'use strict';
 
+  // Apply a saved light/dark override before first paint (see src/lib/theme.ts).
+  try {
+    var theme = localStorage.getItem('xe-theme');
+    if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+  } catch (_) {
+    // localStorage unavailable: follow the system scheme.
+  }
+
   var START_TIMEOUT_MS = 4000;
   var errors = [];
   var mounted = false;
@@ -34,7 +42,6 @@
     var b = document.createElement('button');
     b.type = 'button';
     b.textContent = label;
-    b.style.cssText = 'margin:0 6px 6px 0;padding:4px 8px;font:inherit;cursor:pointer';
     b.addEventListener('click', onClick);
     return b;
   }
@@ -42,7 +49,6 @@
   function line(text) {
     var pre = document.createElement('pre');
     pre.textContent = text;
-    pre.style.cssText = 'margin:0 0 6px;white-space:pre-wrap;word-break:break-word';
     return pre;
   }
 
@@ -54,9 +60,6 @@
       return;
     }
     box.hidden = false;
-    box.style.cssText =
-      'padding:12px;font:12px/1.4 ui-monospace,Menlo,monospace;background:#fff;color:#111;' +
-      'border-bottom:1px solid #ddd';
     box.textContent = '';
 
     if (errors.length === 0) {
